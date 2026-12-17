@@ -10,12 +10,16 @@ import numpy as np
 from pm4py.algo.evaluation.replay_fitness.variants import alignment_based
 from scipy.constants import precision
 
-from evaluation.metrics import compute_quality_metrics
+from src.evaluation.metrics import compute_quality_metrics
 from src.utils.log_utils import load_event_log
 from src.definitions import get_output_path
 from src.anonymization.z_anonymity import apply_z_anonymity
 from src.anonymization.ngram_z_anonymity import apply_ngram_z_anonymity
-from src.anonymization.baseline import apply_baseline
+from src.anonymization.baseline import (
+    apply_baseline,
+    apply_centralized_finite,
+    apply_distributed_infinite,
+)
 from src.evaluation.metrics import get_ratio_of_remaining_directly_follows, compute_fitness
 from src.evaluation.event_log_stats import get_event_log_stats
 from src.evaluation.reidentification_risk import calculate_reidentification_risk
@@ -23,6 +27,8 @@ from src.evaluation.reidentification_risk import calculate_reidentification_risk
 # Constants
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 EVENT_LOG_PATH = Path(os.path.join(SCRIPT_DIR, '../data/input/')).resolve()
+CENTRALIZED_FINITE = 'baseline-centralized-finite'
+DISTRIBUTED_INFINITE = 'baseline-distributed-infinite'
 
 # Globals for worker caching
 _worker_original_log = None
@@ -100,24 +106,31 @@ def _execute_task(
     """
     Core computation shared between Pool-worker and sequential execution paths.
     """
-    # Apply anonymization or baseline
     if algorithm == 'baseline':
         anonymized_log, number_of_edited_traces = apply_baseline(
-            original_log, z, time_window if time_window is not None else 0, mode, ngram_size, explicit
+            original_log, z, time_window, mode, ngram_size, explicit
+        )
+    elif algorithm == CENTRALIZED_FINITE:
+        anonymized_log, number_of_edited_traces = apply_centralized_finite(
+            original_log, z, time_window, mode, ngram_size, explicit
+        )
+    elif algorithm == DISTRIBUTED_INFINITE:
+        anonymized_log, number_of_edited_traces = apply_distributed_infinite(
+            original_log, z, mode, ngram_size, explicit, source_attribute
+        )
+    elif algorithm == 'z-anonymity':
+        anonymized_log, number_of_edited_traces = anonymize_log(
+            original_log, z, time_window, mode, ngram_size, explicit, source_attribute
         )
     else:
-        if mode == 'single':
-            anonymized_log, number_of_edited_traces = apply_z_anonymity(
-                original_log, z, time_window if time_window is not None else 0, explicit, source_attribute
-            )
-        else:  # 'ngram'
-            anonymized_log, number_of_edited_traces = apply_ngram_z_anonymity(
-                original_log, z, time_window if time_window is not None else 0, ngram_size, explicit, source_attribute
-            )
+        raise ValueError(f"Unknown algorithm: {algorithm}")
 
-    anonymized_log_stats = get_event_log_stats(original_log, anonymized_log, number_of_edited_traces)
-    ratio_of_remaining_directly_follows = get_ratio_of_remaining_directly_follows(original_log, anonymized_log)
-    fitness, precision, generalization, simplicity = compute_quality_metrics(original_log, anonymized_log, alignment_based, use_multiprocessing)
+    anonymized_log_stats = get_event_log_stats(
+        original_log, anonymized_log, number_of_edited_traces)
+    ratio_of_remaining_directly_follows = get_ratio_of_remaining_directly_follows(
+        original_log, anonymized_log)
+    fitness, precision, generalization, simplicity = compute_quality_metrics(
+        original_log, anonymized_log, alignment_based, use_multiprocessing)
     if len(anonymized_log) == 0:
         reidentification_protection = None
     else:
@@ -169,7 +182,7 @@ def test_different_z_values_with_pool(
     cores_to_use: int = 4,
     seed: int | None = None,
     alignment_based: bool = False,
-    task_internal_multi_processing: bool = False, # mind that
+    task_internal_multi_processing: bool = False,  # mind that
 ):
     mode_suffix = f"_{mode}"
     if mode == 'ngram':
@@ -179,10 +192,16 @@ def test_different_z_values_with_pool(
     output_filename = f'results{mode_suffix}.json'
     output_path = get_output_path(output_filename, log_name)
 
-    # Prepare task list
+    if source_attribute is None:
+        raise ValueError("Distributed filtering requires a source attribute")
+
     tasks = []
+
+    # Distributed filtering with each finite window
     for z in z_values:
         for window in time_windows:
+            if window is None:  # Both unbounded runs are scheduled separately.
+                continue
             tasks.append({
                 'log_path': log_path,
                 'z': z,
@@ -196,7 +215,9 @@ def test_different_z_values_with_pool(
                 'seed': seed,
                 'alignment_based': alignment_based,
             })
-    for z in z_values:  # baseline tasks
+
+    # Baseline 1: Centralized filtering with an infinite window
+    for z in z_values:
         tasks.append({
             'log_path': log_path,
             'z': z,
@@ -207,6 +228,41 @@ def test_different_z_values_with_pool(
             'source_attribute': source_attribute,
             'log_name': log_name,
             'algorithm': 'baseline',
+            'seed': seed,
+            'alignment_based': alignment_based,
+        })
+
+    # Baseline 2: Centralized filtering with each finite window
+    for z in z_values:
+        for window in time_windows:
+            if window is None:
+                continue
+            tasks.append({
+                'log_path': log_path,
+                'z': z,
+                'time_window': window,
+                'mode': mode,
+                'ngram_size': ngram_size,
+                'explicit': explicit,
+                'source_attribute': source_attribute,
+                'log_name': log_name,
+                'algorithm': CENTRALIZED_FINITE,
+                'seed': seed,
+                'alignment_based': alignment_based,
+            })
+
+    # Baseline 3: Distributed filtering with an infinite window
+    for z in z_values:
+        tasks.append({
+            'log_path': log_path,
+            'z': z,
+            'time_window': None,
+            'mode': mode,
+            'ngram_size': ngram_size,
+            'explicit': explicit,
+            'source_attribute': source_attribute,
+            'log_name': log_name,
+            'algorithm': DISTRIBUTED_INFINITE,
             'seed': seed,
             'alignment_based': alignment_based,
         })
@@ -283,16 +339,15 @@ def main():
         else:
             source_attribute = 'org:resource'
 
-        
         alignment_based_for_log = False if log_name == 'BPIC17' else ALIGNMENT_BASED
 
         full_path = os.path.join(EVENT_LOG_PATH, raw_log)
 
-        h = 3600 # 1 hour in seconds
+        h = 3600  # 1 hour in seconds
         TIME_WINDOWS = [4*h, 24*h, 48*h, 72*h]  # 72h in seconds
         Z_VALUES = list(range(1, 31))
         for mode in ['ngram']:  # you can add 'single' if desired
-            for ngram_size in [1,2,3]:
+            for ngram_size in [1, 2, 3]:
                 for explicit in [False, True]:
                     print(
                         f"\nTesting z-anonymity for {log_name} | "
