@@ -2,6 +2,8 @@ import argparse
 import json
 import os
 import sys
+from math import sqrt
+from statistics import mean, stdev
 from tempfile import NamedTemporaryFile
 from typing import Literal
 from pathlib import Path
@@ -10,7 +12,7 @@ from multiprocessing import Pool
 
 import numpy as np
 from pm4py.algo.evaluation.replay_fitness.variants import alignment_based
-from scipy.constants import precision
+from scipy.stats import t
 
 if __package__ in (None, ""):  # Allow python src/test_z_anonymity.py from the project root.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -103,14 +105,8 @@ def _run_single_task(args):
     )
 
 
-def _execute_task(
-    original_log, source_attribute,
-    z, time_window, mode, ngram_size, explicit,
-    log_name, algorithm, seed, alignment_based, use_multiprocessing
-):
-    """
-    Core computation shared between Pool-worker and sequential execution paths.
-    """
+def _filter_log(original_log, source_attribute, z, time_window, mode, ngram_size, explicit, algorithm):
+    """Use the same filter for fresh experiments and saved configurations."""
     if algorithm == 'baseline':
         anonymized_log, number_of_edited_traces = apply_baseline(
             original_log, z, time_window, mode, ngram_size, explicit
@@ -129,6 +125,44 @@ def _execute_task(
         )
     else:
         raise ValueError(f"Unknown algorithm: {algorithm}")
+    return anonymized_log, number_of_edited_traces
+
+
+def _protection_metrics(anonymized_log, seed=42, n_jobs=1):
+    """Repeat the existing five-point draw on the same released log."""
+    by_seed = {}
+    average = interval = None
+    if len(anonymized_log) > 0:
+        # A_list* computes one draw per call, regardless of its repetitions argument.
+        first_seed = 42 if seed is None else seed
+        for run_seed in range(first_seed, first_seed + 10):
+            risk = calculate_reidentification_risk(
+                anonymized_log, projection='A_list*', number_points=5,
+                repetitions=1, seed=run_seed, n_jobs=n_jobs,
+            )['risk_metrics']['mean']
+            by_seed[str(run_seed)] = 1 - risk
+
+        n = len(by_seed)
+        average = mean(by_seed.values())
+        margin = t.ppf(0.975, df=n - 1) * stdev(by_seed.values()) / sqrt(n)
+        interval = [max(0.0, average - margin), min(1.0, average + margin)]
+
+    return {
+        'reidentification_protection': average,
+        'reidentification_protection_ci95': interval,
+        'reidentification_protection_by_seed': by_seed,
+    }
+
+
+def _execute_task(
+    original_log, source_attribute,
+    z, time_window, mode, ngram_size, explicit,
+    log_name, algorithm, seed, alignment_based, use_multiprocessing
+):
+    """Core computation shared between Pool-worker and sequential execution paths."""
+    anonymized_log, number_of_edited_traces = _filter_log(
+        original_log, source_attribute, z, time_window, mode, ngram_size, explicit, algorithm
+    )
 
     anonymized_log_stats = get_event_log_stats(
         original_log, anonymized_log, number_of_edited_traces)
@@ -136,17 +170,7 @@ def _execute_task(
         original_log, anonymized_log)
     fitness, precision, generalization, simplicity = compute_quality_metrics(
         original_log, anonymized_log, alignment_based, use_multiprocessing)
-    if len(anonymized_log) == 0:
-        reidentification_protection = None
-    else:
-        # Determine base projection
-        projection_base = 'A_list*'
-        n_jobs_risk = multiprocessing.cpu_count() if use_multiprocessing else 1
-        reid_risk = calculate_reidentification_risk(
-            anonymized_log, projection=projection_base, ngram_size=ngram_size,
-            seed=seed, n_jobs=n_jobs_risk
-        )
-        reidentification_protection = 1 - reid_risk['risk_metrics']['mean']
+    n_jobs_risk = multiprocessing.cpu_count() if use_multiprocessing else 1
 
     result = {
         'parameters': {
@@ -163,7 +187,7 @@ def _execute_task(
         'precision': precision,
         'generalization': generalization,
         'simplicity': simplicity,
-        'reidentification_protection': reidentification_protection
+        **_protection_metrics(anonymized_log, seed, n_jobs_risk),
     }
     return result
 
@@ -177,6 +201,33 @@ def _flush_results(results: list, output_path: Path) -> None:
         os.replace(tmp.name, output_path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def _update_protection(log_path, source_attribute, log_dir):
+    """Reconstruct each saved release once, without rerunning utility metrics."""
+    original_log = None
+    for path in sorted(log_dir.glob('results_*.json')):
+        results = json.loads(path.read_text(encoding='utf-8'))
+        for i, row in enumerate(results, 1):
+            if 'reidentification_protection_by_seed' in row:
+                continue  # Completed rows are checkpointed after all ten draws.
+            if original_log is None:
+                original_log = load_event_log(log_path)
+
+            print(f"{path} [{i}/{len(results)}] updating protection")
+            p = row['parameters']
+            filtered, _ = _filter_log(
+                original_log, source_attribute, p['z'], p['time_window'], p['mode'],
+                p['ngram_size'], p['explicit'], p['anom_alg'],
+            )
+            stats = row['anonymized_log_stats']
+            if (sum(map(len, filtered)) != stats['anom_number_of_remaining_events']
+                    or len(filtered) != round(stats['trace_removal_rate'] * len(original_log))):
+                raise ValueError(f"Released event or trace count differs in {path}, row {i}")
+
+            row['reidentification_protection_original'] = row['reidentification_protection']
+            row.update(_protection_metrics(filtered))
+            _flush_results(results, path)
 
 
 def _run_key(algorithm: str, params: dict) -> tuple:
@@ -373,9 +424,14 @@ def test_different_z_values_with_pool(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run z-anonymity experiments.")
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--only-new-baselines", action="store_true",
         help="Extend existing JSON files with missing centralized-finite and distributed-infinite runs.",
+    )
+    mode_group.add_argument(
+        "--update-protection", action="store_true",
+        help="Update protection in saved rows using seeds 42–51. Defaults to data/output.",
     )
     parser.add_argument(
         "--results-dir", type=Path,
@@ -407,6 +463,10 @@ def main(argv=None):
         alignment_based_for_log = False if log_name == 'BPIC17' else ALIGNMENT_BASED
 
         full_path = os.path.join(EVENT_LOG_PATH, raw_log)
+        if args.update_protection:
+            log_dir = (args.results_dir or DATA_DIR / 'output') / log_name
+            _update_protection(full_path, source_attribute, log_dir)
+            continue
 
         h = 3600  # 1 hour in seconds
         TIME_WINDOWS = [4*h, 24*h, 48*h, 72*h]  # 72h in seconds
