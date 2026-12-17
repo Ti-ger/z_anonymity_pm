@@ -1,6 +1,8 @@
-import os
+import argparse
 import json
-import random
+import os
+import sys
+from tempfile import NamedTemporaryFile
 from typing import Literal
 from pathlib import Path
 import multiprocessing
@@ -10,9 +12,12 @@ import numpy as np
 from pm4py.algo.evaluation.replay_fitness.variants import alignment_based
 from scipy.constants import precision
 
+if __package__ in (None, ""):  # Allow python src/test_z_anonymity.py from the project root.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from src.evaluation.metrics import compute_quality_metrics
 from src.utils.log_utils import load_event_log
-from src.definitions import get_output_path
+from src.definitions import DATA_DIR, get_output_path
 from src.anonymization.z_anonymity import apply_z_anonymity
 from src.anonymization.ngram_z_anonymity import apply_ngram_z_anonymity
 from src.anonymization.baseline import (
@@ -163,11 +168,39 @@ def _execute_task(
     return result
 
 
-def _flush_results(results: list, output_path: str) -> None:
-    """Serialize and write current results list to disk."""
-    serializable_results = convert_to_serializable(results)
-    with open(output_path, 'w') as f:
-        json.dump(serializable_results, f, indent=2)
+def _flush_results(results: list, output_path: Path) -> None:
+    """Replace the last checkpoint only after the new JSON is fully written."""
+    tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(convert_to_serializable(results), tmp, indent=2)
+        os.replace(tmp.name, output_path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _run_key(algorithm: str, params: dict) -> tuple:
+    """Match the six parameters stored in a result, including null n for single mode."""
+    n = params['ngram_size'] if params['mode'] == 'ngram' else None
+    return algorithm, params['z'], params['time_window'], params['mode'], n, params['explicit']
+
+
+def _pending_baselines(tasks: list, results: list) -> list:
+    """Skip saved configurations and duplicate requests within this run."""
+    seen = set()
+    for row in results:
+        params = row['parameters']
+        seen.add(_run_key(params['anom_alg'], params))
+
+    pending = []
+    for task in tasks:
+        if task['algorithm'] not in (CENTRALIZED_FINITE, DISTRIBUTED_INFINITE):
+            continue
+        key = _run_key(task['algorithm'], task)
+        if key not in seen:
+            pending.append(task)
+            seen.add(key)
+    return pending
 
 
 def test_different_z_values_with_pool(
@@ -183,6 +216,8 @@ def test_different_z_values_with_pool(
     seed: int | None = None,
     alignment_based: bool = False,
     task_internal_multi_processing: bool = False,  # mind that
+    only_new_baselines: bool = False,
+    results_dir: Path | None = None,
 ):
     mode_suffix = f"_{mode}"
     if mode == 'ngram':
@@ -190,7 +225,16 @@ def test_different_z_values_with_pool(
     if explicit:
         mode_suffix += "_explicit"
     output_filename = f'results{mode_suffix}.json'
-    output_path = get_output_path(output_filename, log_name)
+    if results_dir is not None:
+        output_path = Path(results_dir) / log_name / output_filename
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        output_path = get_output_path(output_filename, log_name)
+        # The checked-in experiments live in data/output, while fresh runs use output_f.
+        if only_new_baselines and not output_path.exists():
+            saved_path = DATA_DIR / 'output' / log_name / output_filename
+            if saved_path.is_file():
+                output_path = saved_path
 
     if source_attribute is None:
         raise ValueError("Distributed filtering requires a source attribute")
@@ -268,6 +312,16 @@ def test_different_z_values_with_pool(
         })
 
     results = []
+    if only_new_baselines:
+        if output_path.exists():
+            with output_path.open(encoding="utf-8") as file:
+                results = json.load(file)
+            if not isinstance(results, list):
+                raise ValueError(f"Expected a JSON array of results in {output_path}")
+        tasks = _pending_baselines(tasks, results)
+        print(f"{output_path}: {len(results)} existing rows, {len(tasks)} new baseline runs pending")
+        if not tasks:
+            return results
 
     if task_internal_multi_processing:
         # -------------------------------------------------------
@@ -317,7 +371,18 @@ def test_different_z_values_with_pool(
     return results
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run z-anonymity experiments.")
+    parser.add_argument(
+        "--only-new-baselines", action="store_true",
+        help="Extend existing JSON files with missing centralized-finite and distributed-infinite runs.",
+    )
+    parser.add_argument(
+        "--results-dir", type=Path,
+        help="Results root containing one subdirectory per event log. Overrides automatic path selection.",
+    )
+    args = parser.parse_args(argv)
+
     # ── Runtime flags ────────────────────────────────────────────────────────
     # True  : alignment-based fitness/precision (accurate, slow)
     # False : token-based replay (fast, approximate)
@@ -366,6 +431,8 @@ def main():
                         seed=42,
                         alignment_based=alignment_based_for_log,
                         task_internal_multi_processing=TASK_INTERNAL_MULTI_PROCESSING,
+                        only_new_baselines=args.only_new_baselines,
+                        results_dir=args.results_dir,
                     )
 
 
