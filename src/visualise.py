@@ -1094,7 +1094,7 @@ def visualize_sepsis(df):
     #                        'f1', 'Sepsis', '--', 1.0, None, color='gray'))
     f1AndProtSepsis = [timewindowFig, ngramsFig, explicitFig]
     plot_figures_and_save(
-        df, "Sepsis", [removalSepsis, fitnessSepsis, dfrSepsis, precisionSepsis, f1Sepsis, protectionSepsis], ["Time Windows", "Ngrams", "Explizit Z"], ["Event and Trace Removal", "Fitness", "Remaining Directly Follows Relations", "Precision", "F1", "Re-Identification Protection"], save_png=False)
+        df, "Sepsis", [removalSepsis, fitnessSepsis, dfrSepsis, precisionSepsis, f1Sepsis, protectionSepsis], ["Time Windows", "Ngrams", "Explizit Z"], ["Events and Traces retained", "Fitness", "Remaining Directly Follows Relations", "Precision", "F1", "Re-Identification Protection"], save_png=False)
 
 
 def visualize_logs_ngrams(df):
@@ -1464,7 +1464,6 @@ def plot_case_duration(df):
 
     plt.xlabel("Case Duration")
     g.legend_.set_title("Event Log")
-    plt.title("Inter Event Time")
     plt.tight_layout()
 
     plt.xticks([60, 3600, 86400, 604800, 2592000, 7776000, 15552000],
@@ -1499,7 +1498,6 @@ def plot_ie(df):
 
     plt.xlabel("Time till the next event in the case occurs")
     # plt.ylabel("Number of events")
-    plt.title("Inter Event Time")
 
     plt.tight_layout()
     g.legend_.set_title("Event Log")
