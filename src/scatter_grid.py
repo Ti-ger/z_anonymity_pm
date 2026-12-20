@@ -1,13 +1,7 @@
 """
 Visualize four process-mining event logs as scatter plots in a 2 × 2 grid.
 
-The y-axis is organized as two visual columns:
-
-    Resource A    Activity 1
-                  Activity 2
-                  Activity 3
-    Resource B    Activity 1
-                  Activity 4
+Each resource spans one row per activity. Only the resource is labelled.
 
 All plots use:
     - the same time origin
@@ -462,10 +456,8 @@ def build_axis_layout(
     list[float],
 ]:
     """
-    Build a two-column hierarchical y-axis layout.
-
-    Activities are displayed as normal y-axis tick labels. Each resource is
-    displayed once to the left of the corresponding group of activities.
+    Build a hierarchical y-axis layout with one row per resource/activity
+    pair and one centered label per resource.
 
     Returns:
         activity_labels:
@@ -588,33 +580,13 @@ def configure_y_axis(
     separator_positions: Sequence[float],
     show_labels: bool,
 ) -> None:
-    """
-    Display resources and activities in two visual columns.
-
-    The column headings are positioned directly above their corresponding
-    resource and activity labels.
-    """
-    positions = range(len(activity_labels))
-
-    axis.set_yticks(positions)
+    """Keep the activity rows but label only the resource groups."""
+    axis.set_yticks([])
 
     if show_labels:
-        axis.set_yticklabels(
-            activity_labels,
-            fontsize=9,
-        )
-
-        axis.tick_params(
-            axis="y",
-            which="major",
-            pad=8,
-            length=0,
-        )
-
-        # Resource values: left-hand label column.
         for resource, y_position in resource_positions:
             axis.text(
-                -0.30,
+                -0.02,
                 y_position,
                 resource,
                 transform=axis.get_yaxis_transform(),
@@ -625,9 +597,8 @@ def configure_y_axis(
                 clip_on=False,
             )
 
-        # Column heading above the resource labels.
         axis.text(
-            -0.30,
+            -0.02,
             1.02,
             "Resource",
             transform=axis.transAxes,
@@ -636,27 +607,6 @@ def configure_y_axis(
             fontsize=10,
             fontweight="bold",
             clip_on=False,
-        )
-
-        # Column heading above the activity labels.
-        axis.text(
-            -0.02,
-            1.02,
-            "Activity",
-            transform=axis.transAxes,
-            horizontalalignment="right",
-            verticalalignment="bottom",
-            fontsize=10,
-            fontweight="bold",
-            clip_on=False,
-        )
-
-    else:
-        axis.tick_params(
-            axis="y",
-            which="major",
-            labelleft=False,
-            length=0,
         )
 
     # Place the first resource/activity at the top.
