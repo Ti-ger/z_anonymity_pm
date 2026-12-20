@@ -44,6 +44,7 @@ SAVE_PNG = False  # set True to get PNG as well
 NGRAMS = [1, 2, 3]
 DEFAULT_WINDOW = 259200
 DEFAULT_NGRAM = 1
+DEFAULT_MIN_EVENT_RETENTION = 0.10
 SEPSIS_COLORS = sns.color_palette("colorblind", n_colors=4)
 EXPLICIT = [False, True]
 
@@ -1537,15 +1538,19 @@ def get_pareto_optimum(df):
 def visualize_tradeoff(
     df, minimal_f1=0.0, minimal_priv=0.0, minimal_time_window=None,
     minimal_ngram=0, minimal_z=0, minimal_fitness=None,
-    output_dir=None, save_png=True,
+    output_dir=None, save_png=True, min_event_retention=DEFAULT_MIN_EVENT_RETENTION,
 ):
     """Export per-log measured privacy--utility fronts for plain z-anonymity.
 
     Gray points and pareto_candidates.csv include all measured configurations.
     The front requires z > 1 and positive F1 and protection. Additional
     minimum constraints are inclusive and apply only to the front.
+    min_event_retention is the fraction of original events retained (0 to 1).
+    Zero disables the filter. A positive minimum excludes unknown retention.
     Missing time-window metadata is allowed unless a window minimum is set.
     """
+    if not 0 <= min_event_retention <= 1:
+        raise ValueError("min_event_retention must be between 0 and 1.")
     present_logs = list(df["log_name"].dropna().unique())
     log_names = [name for name in LOG_NAMES if name in present_logs]
     log_names.extend(name for name in present_logs if name not in LOG_NAMES)
@@ -1565,6 +1570,14 @@ def visualize_tradeoff(
         "z": minimal_z,
         "fitness": minimal_fitness,
     }
+    retention_label = ""
+    retention_caption = ""
+    if min_event_retention > 0:
+        # Despite its name, event_log_stats stores remaining / original here.
+        minimums["event_removal_rate"] = min_event_retention
+        percent = f"{min_event_retention * 100:g}"
+        retention_label = f", at least {percent}% of events retained"
+        retention_caption = rf" Each configuration retains at least {percent}\% of the original events."
     sns.set_theme(
         style="whitegrid",
         rc={
@@ -1656,7 +1669,7 @@ def visualize_tradeoff(
     )
     fig.legend(
         [circle, diamonds], ["Evaluated configurations",
-                             r"Pareto front ($z > 1$, positive F1 and protection)"],
+                             rf"Pareto front ($z > 1$, positive F1 and protection{retention_label})"],
         handler_map={tuple: HandlerTuple(ndivide=None, pad=0.15)},
         loc="center", bbox_to_anchor=(0.5, 0.52 / height), frameon=False,
         ncol=2, fontsize=10, handlelength=len(palette), handletextpad=0.5,
@@ -1674,9 +1687,14 @@ def visualize_tradeoff(
     pareto = pd.concat(all_fronts, ignore_index=True).sort_values(
         ["log_name", "reidentification_protection", "f1", "z",
          "ngram_size", "time_window"], kind="stable")
-    pareto.to_csv(output_dir / "pareto.csv", index=False)
-    pd.concat(all_candidates, ignore_index=True).to_csv(
-        output_dir / "pareto_candidates.csv", index=False)
+    for filename, rows in (
+        ("pareto.csv", pareto),
+        ("pareto_candidates.csv", pd.concat(all_candidates, ignore_index=True)),
+    ):
+        rows.assign(
+            f1=rows["f1"].map("{:.3f}".format),
+            reidentification_protection=rows["reidentification_protection"].map("{:.3f}".format),
+        ).to_csv(output_dir / filename, index=False)
     pd.DataFrame(summaries).to_csv(output_dir / "pareto_summary.csv", index=False)
 
     table = pareto.copy()
@@ -1692,10 +1710,10 @@ def visualize_tradeoff(
         "reidentification_protection": "Protection",
     })
     latex_table = table.to_latex(
-        index=False, float_format="%.6f", na_rep="--",
+        index=False, float_format="%.3f", na_rep="--",
         caption=("Pareto-optimal plain z-anonymity configurations for $z > 1$ "
-                 "with positive protection and F1. Distinct configurations with "
-                 "equal objective values are retained."),
+                 f"with positive protection and F1.{retention_caption} "
+                 "Distinct configurations with equal objective values are retained."),
         label="tab:pareto", escape=True,
     )
     (output_dir / "pareto.tex").write_text(latex_table, encoding="utf-8")
@@ -1707,9 +1725,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate evaluation figures from saved results.")
     parser.add_argument("--pareto-only", action="store_true",
                         help="Regenerate only the measured protection/F1 figure and table.")
+    parser.add_argument("--min-event-retention", type=float, default=DEFAULT_MIN_EVENT_RETENTION,
+                        metavar="FRACTION",
+                        help="Minimum fraction of original events retained for the Pareto "
+                             "front (0 to 1, default %(default)s). Use 0 to disable.")
     arguments = parser.parse_args()
+    if not 0 <= arguments.min_event_retention <= 1:
+        parser.error("--min-event-retention must be between 0 and 1")
     df = visualize_multiple_logs(LOG_NAMES, result_dir=RESULT_DIR)
-    visualize_tradeoff(df)
+    visualize_tradeoff(df, min_event_retention=arguments.min_event_retention)
     if arguments.pareto_only:
         sys.exit(0)
     active_traces_df = visualize_active_traces(
