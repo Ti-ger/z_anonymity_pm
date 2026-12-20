@@ -10,6 +10,7 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.lines import Line2D
+from matplotlib.legend_handler import HandlerTuple
 import math
 from dataclasses import dataclass
 import matplotlib as mpl
@@ -1540,8 +1541,9 @@ def visualize_tradeoff(
 ):
     """Export per-log measured privacy--utility fronts for plain z-anonymity.
 
-    Defaults include every configuration with both objectives measured,
-    including zero scores. Optional minimum constraints are inclusive.
+    Gray points and pareto_candidates.csv include all measured configurations.
+    The front requires z > 1 and positive F1 and protection. Additional
+    minimum constraints are inclusive and apply only to the front.
     Missing time-window metadata is allowed unless a window minimum is set.
     """
     present_logs = list(df["log_name"].dropna().unique())
@@ -1571,52 +1573,66 @@ def visualize_tradeoff(
         },
     )
 
+    titles = {
+        "env_permit": "Environmental Permit",
+        "BPIC_2012_O": "BPIC 2012 O",
+        "BPIC_2020": "BPIC 2020",
+    }
     ncols = min(2, len(log_names))
     nrows = math.ceil(len(log_names) / ncols)
     fig, axes = plt.subplots(
-        nrows, ncols, figsize=(5 * ncols, 4 * nrows),
+        nrows, ncols, figsize=(5 * ncols, 3.6 * nrows + 1.1),
         sharex=True, sharey=True, squeeze=False,
     )
-    for ax, log_name, color in zip(axes.flat, log_names, palette):
+    ticks = np.linspace(0, 1, 6)
+    for i, (ax, log_name, color) in enumerate(zip(axes.flat, log_names, palette)):
         selected = df.loc[
             df["anom_alg"].eq("z-anonymity")
             & df["explicit"].eq(False)
             & df["log_name"].eq(log_name)
         ]
         measured = selected.dropna(subset=["f1", "reidentification_protection"])
-        log_df = measured
+        candidates = measured[columns].drop_duplicates()
+        eligible = measured.loc[
+            measured["z"].gt(1)
+            & measured["f1"].gt(0)
+            & measured["reidentification_protection"].gt(0)
+        ]
         for column, minimum in minimums.items():
             if minimum is not None:
-                log_df = log_df.loc[log_df[column] >= minimum]
-        log_df = log_df[columns].drop_duplicates()
-        pareto_df = get_pareto_optimum(log_df)
-        if log_df.empty:
-            ax.text(0.5, 0.5, "No eligible measured configurations",
+                eligible = eligible.loc[eligible[column] >= minimum]
+        eligible = eligible[columns].drop_duplicates()
+        pareto_df = get_pareto_optimum(eligible)
+        if candidates.empty:
+            ax.text(0.5, 0.5, "No measured configurations",
                     ha="center", va="center", transform=ax.transAxes)
         else:
             ax.scatter(
-                log_df["reidentification_protection"], log_df["f1"],
-                color="gray", s=24, alpha=0.35,
-                label="Evaluated configurations", zorder=1,
+                candidates["reidentification_protection"], candidates["f1"],
+                color="gray", s=18, alpha=0.3, edgecolors="none", zorder=1,
             )
             ax.scatter(
                 pareto_df["reidentification_protection"], pareto_df["f1"],
-                color=color, s=45, edgecolors="white", linewidths=0.5,
-                label="Pareto front", zorder=2,
+                color=color, marker="D", s=45, edgecolors="white",
+                linewidths=0.6, zorder=2,
             )
-            ax.legend(loc="lower left", fontsize=8)
-        ax.set_title(log_name)
-        ax.set_xlabel("Measured re-identification protection")
-        ax.set_ylabel("F1 score")
+        ax.set_title(f"({chr(97 + i)}) {titles.get(log_name, log_name)}", pad=8)
+        ax.set_axisbelow(True)
+        ax.grid(color="#E5E5E5", linewidth=0.5)
+        sns.despine(ax=ax)
+        ax.set_xticks(ticks)
+        ax.set_yticks(ticks)
+        ax.tick_params(labelbottom=i + ncols >= len(log_names))
         ax.set_xlim(-0.02, 1.02)
         ax.set_ylim(-0.02, 1.02)
         all_fronts.append(pareto_df)
-        all_candidates.append(log_df)
+        all_candidates.append(candidates)
         summaries.append({
             "log_name": log_name,
             "plain_configurations": len(selected),
             "missing_objectives": len(selected) - len(measured),
-            "eligible_configurations": len(log_df),
+            "plotted_configurations": len(candidates),
+            "eligible_configurations": len(eligible),
             "pareto_configurations": len(pareto_df),
             "pareto_points": len(pareto_df.drop_duplicates(
                 subset=["f1", "reidentification_protection"])),
@@ -1624,11 +1640,31 @@ def visualize_tradeoff(
     for ax in list(axes.flat)[len(log_names):]:
         ax.set_visible(False)
 
+    # Reserve a fixed-height footer even when plotting just one row.
+    height = fig.get_figheight()
+    fig.tight_layout(rect=(0.35 / fig.get_figwidth(), 1.0 / height, 1, 1))
+    fig.supylabel(r"F1 score", x=0.1 / fig.get_figwidth(),
+                  y=0.5 + 0.5 / height, fontsize=13)
+    fig.supxlabel(r"Re-identification protection",
+                  y=0.77 / height, fontsize=13)
+    circle = Line2D([], [], linestyle="none", marker="o", markersize=5,
+                    color="gray", markeredgecolor="none", alpha=0.5)
+    diamonds = tuple(
+        Line2D([], [], linestyle="none", marker="D", markersize=6,
+               color=color, markeredgecolor="white", markeredgewidth=0.6)
+        for color in palette
+    )
+    fig.legend(
+        [circle, diamonds], ["Evaluated configurations",
+                             r"Pareto front ($z > 1$, positive F1 and protection)"],
+        handler_map={tuple: HandlerTuple(ndivide=None, pad=0.15)},
+        loc="center", bbox_to_anchor=(0.5, 0.52 / height), frameon=False,
+        ncol=2, fontsize=10, handlelength=len(palette), handletextpad=0.5,
+    )
     if output_dir is None:
         output_dir = get_figure_output_path("pareto", "pareto.pdf").parent
     output_dir = pathlib.Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
     fig.savefig(output_dir / "pareto.pdf", bbox_inches="tight", pad_inches=0.2)
     if save_png:
         fig.savefig(output_dir / "pareto.png", dpi=300,
@@ -1657,8 +1693,8 @@ def visualize_tradeoff(
     })
     latex_table = table.to_latex(
         index=False, float_format="%.6f", na_rep="--",
-        caption=("Pareto-optimal plain z-anonymity configurations, maximizing "
-                 "measured protection and F1. Distinct configurations with "
+        caption=("Pareto-optimal plain z-anonymity configurations for $z > 1$ "
+                 "with positive protection and F1. Distinct configurations with "
                  "equal objective values are retained."),
         label="tab:pareto", escape=True,
     )
